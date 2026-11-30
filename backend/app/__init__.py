@@ -10,6 +10,7 @@ from app.routes.vehicle_routes import vehicle_bp
 from app.routes.driver_routes import driver_bp
 from app.routes.bus_stop_routes import bus_stop_bp
 from app.routes.route_routes import route_bp
+from app.routes.user_routes import user_bp
 
 def create_app():
     app = Flask(__name__)
@@ -31,6 +32,7 @@ def create_app():
     app.register_blueprint(driver_bp)
     app.register_blueprint(bus_stop_bp)
     app.register_blueprint(route_bp)
+    app.register_blueprint(user_bp)
 
     from app.routes.notifications import notifications
 
