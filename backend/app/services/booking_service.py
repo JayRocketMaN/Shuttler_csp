@@ -81,3 +81,33 @@ def get_user_bookings(user_id):
     return result
 
 
+def cancel_booking(user_id, booking_id):
+    booking = Booking.query.filter_by(
+        id = booking_id, 
+        user_id = user_id
+    ).first()
+
+    if not booking:
+        return None, "booking not found or you do not have permission to cancel it"
+
+    if booking.status == "cancelled":
+        return None, "this booking is already cancell"
+
+    # checkx if trip has already departed
+    trip = booking.trip
+    if trip and trip.departure_time < datetime.utcnow():
+        return None, "you can't cancel a booking for a trip that has already departed"
+
+    booking.status = "cancelled"
+
+    try:
+
+        db.session.commit()
+    except Exception as e:
+
+        db.session.rollback()
+        print("DB Error: ", e)
+        return None, "DB error while cancelling booking"
+
+    return booking, None
+

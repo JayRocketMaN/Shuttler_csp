@@ -1,7 +1,7 @@
 
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from app.services.booking_service import create_new_booking, get_user_bookings
+from app.services.booking_service import create_new_booking, get_user_bookings, cancel_booking
 
 
 booking_bp = Blueprint('booking', __name__, url_prefix = '/api/v1/bookings')
@@ -53,5 +53,24 @@ def get_my_bookings():
     return jsonify({
         "count": len(my_bookings),
         "bookings": my_bookings
+    }), 200
+
+
+@booking_bp.route('/<int:booking_id>/cancel', methods = ['PATCH'])
+@jwt_required()
+def cancel_my_booking(booking_id):
+    current_user_id = int(get_jwt_identity())
+    
+    booking, error = cancel_booking(current_user_id, booking_id)
+
+    if error:
+        return jsonify({
+            "error": error
+        }), 400
+
+    return jsonify({
+        "message": "booking cancelled successfully",
+        "booking_id": booking.id,
+        "status": booking.status
     }), 200
 
