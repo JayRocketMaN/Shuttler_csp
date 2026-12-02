@@ -4,15 +4,22 @@ from app.extensions import db
 from app.models.route_stop import RouteStop
 
 
-# Stores a named route and its ordered bus stops.
+# Stores a named route, its start/end points, and its ordered bus stops.
 class Route(db.Model):
     __tablename__ = 'routes'
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False, unique=True)
+    origin = db.Column(db.String(120), nullable=True)
+    destination = db.Column(db.String(120), nullable=True)
     description = db.Column(db.String(255), nullable=True)
     is_active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+    )
 
     route_stops = db.relationship(
         'RouteStop',
@@ -35,8 +42,11 @@ class Route(db.Model):
         return {
             'id': self.id,
             'name': self.name,
+            'origin': self.origin,
+            'destination': self.destination,
             'description': self.description,
             'is_active': self.is_active,
             'stops': [route_stop.to_dict() for route_stop in self.route_stops],
             'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
