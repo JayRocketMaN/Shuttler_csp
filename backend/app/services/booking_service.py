@@ -63,14 +63,21 @@ def get_user_bookings(user_id):
     result = []
     for booking in bookings:
         result.append({
-            "id": booking.id,
+            "booking_id": booking.id,
             "trip_id": booking.trip_id,
+
+            "route_name": booking.trip.route.name if booking.trip and booking.trip.route else "Unknown Route",
+            "departure_time": booking.trip.departure_time.isoformat() if booking.trip else None,
+
             "pickup": booking.pickup_location,
             "dropoff": booking.dropoff_location,
             "seats": booking.seat_count,
             "total_amount": str(booking.total_amount),
+
             "status": booking.status,
             "created_at": booking.created_at.isoformat()
         })
         
     return result
+
+
