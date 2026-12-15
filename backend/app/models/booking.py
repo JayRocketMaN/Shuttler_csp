@@ -45,6 +45,15 @@ class Booking(db.Model):
             if self.total_amount is not None
             else None
         )
+        selected_seats = [
+            {
+                'seat_id': bs.seat_id,
+                'seat_number': bs.seat.seat_number if bs.seat else None,
+                'row_number': bs.seat.row_number if bs.seat else None,
+                'column_number': bs.seat.column_number if bs.seat else None,
+            }
+            for bs in (self.booking_seats or [])
+        ]
         return {
             'id': self.id,
             'user_id': self.user_id,
@@ -52,9 +61,9 @@ class Booking(db.Model):
             'pickup_location': self.pickup_location,
             'dropoff_location': self.dropoff_location,
             'seat_count': self.seat_count,
+            'seats': selected_seats,
             'total_amount': amount,
             'status': self.status,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
-    

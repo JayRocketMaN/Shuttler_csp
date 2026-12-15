@@ -2,7 +2,9 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required
 from app.utils.decorators import role_required
-from app.services.trip_service import create_new_trip, search_trips, get_all_trips, update_trip_details, delete_trip
+from app.services.trip_service import create_new_trip, get_trip_by_id, get_trip_seat_map, search_trips, get_all_trips, update_trip_details, delete_trip
+from app.models.trip import Trip
+
 
 trip_bp = Blueprint('trip', __name__, url_prefix = '/api/v1/trips')
 
@@ -63,6 +65,21 @@ def get_trips():
         "trips": trips
     }), 200
 
+@trip_bp.route('/<int:trip_id>', methods=['GET'])
+def get_trip(trip_id):
+    trip_data, error = get_trip_by_id(trip_id)
+    if error:
+        return jsonify({"error": error}), 404 if "not found" in error else 400
+
+    return jsonify({"trip": trip_data}), 200
+
+@trip_bp.route('/<int:trip_id>/seats', methods=['GET'])
+def get_trip_seats(trip_id):
+    seat_map, error = get_trip_seat_map(trip_id)
+    if error:
+        return jsonify({"error": error}), 404 if "not found" in error else 400
+
+    return jsonify(seat_map), 200
 
 @trip_bp.route('/<int:trip_id>', methods = ['PATCH'])
 @jwt_required()

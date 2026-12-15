@@ -62,25 +62,6 @@ def get_my_bookings():
     }), 200
 
 
-@booking_bp.route('/<int:booking_id>/cancel', methods = ['PATCH'])
-@jwt_required()
-def cancel_my_booking(booking_id):
-    current_user_id = int(get_jwt_identity())
-    
-    booking, error = cancel_booking(current_user_id, booking_id)
-
-    if error:
-        return jsonify({
-            "error": error
-        }), 400
-
-    return jsonify({
-        "message": "booking cancelled successfully",
-        "booking_id": booking.id,
-        "status": booking.status
-    }), 200
-
-
 @booking_bp.route('/<int:booking_id>', methods=['GET'])
 @jwt_required()
 def get_single_booking(booking_id):

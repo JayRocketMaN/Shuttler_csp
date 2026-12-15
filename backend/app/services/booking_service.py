@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import func
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.extensions import db
 from app.models.booking import (
@@ -9,10 +9,11 @@ from app.models.booking import (
     BOOKING_STATUS_PENDING,
     Booking,
 )
-from app.models.bus_stop import BusStop
 from app.models.route_stop import RouteStop
 from app.models.trip import Trip
 from app.models.user import User
+from app.models.vehicle import Vehicle
+from app.models.vehicle_seat import BookingSeat, Seat
 from app.services.payment_service import process_booking_refund
 from app.services.pricing_service import calculate_segment_fare
 
@@ -25,6 +26,43 @@ class BookingError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+def _resolve_trip_vehicle_id(trip):
+    """
+    Resolves the Vehicle ID for a trip from direct attributes, assigned driver,
+    or matching vehicle_number / plate_number.
+    """
+    vehicle = getattr(trip, 'vehicle', None)
+    vehicle_id = getattr(trip, 'vehicle_id', None) or getattr(vehicle, 'id', None)
+    if vehicle_id is not None:
+        return vehicle_id
+
+    driver = getattr(trip, 'driver', None)
+    if driver is None and getattr(trip, 'driver_id', None) is not None:
+        try:
+            from app.models.driver import Driver
+            driver = Driver.query.get(trip.driver_id)
+        except ImportError:
+            driver = None
+
+    if driver is not None:
+        driver_vehicle = getattr(driver, 'vehicle', None)
+        if driver_vehicle is not None and getattr(driver_vehicle, 'id', None) is not None:
+            return driver_vehicle.id
+        driver_vehicle_id = getattr(driver, 'vehicle_id', None)
+        if driver_vehicle_id is not None:
+            return driver_vehicle_id
+
+    plate = (getattr(trip, 'vehicle_number', None) or '').strip()
+    if plate:
+        for attr in ('vehicle_number', 'plate_number', 'number'):
+            if hasattr(Vehicle, attr):
+                matched = Vehicle.query.filter(getattr(Vehicle, attr).ilike(plate)).first()
+                if matched is not None:
+                    return matched.id
+
+    return None
 
 
 def calculate_total_amount(unit_price, seat_count, insurance_fee=DEFAULT_INSURANCE_FEE):
@@ -107,17 +145,91 @@ def _resolve_route_stops(route_id, data):
     return pickup_rs, dropoff_rs, clean_pickup, clean_dropoff
 
 
+def _parse_and_validate_seats(trip, data):
+    """
+    Validates requested seat_ids (or seat_id) against the trip's vehicle and
+    ensures none are inactive or already reserved on non-cancelled bookings for this trip.
+    Returns a list of Seat ORM instances in requested order.
+    """
+    raw_seat_ids = data.get('seat_ids')
+    if raw_seat_ids is None and 'seat_id' in data and data.get('seat_id') is not None:
+        raw_seat_ids = [data.get('seat_id')]
+
+    if raw_seat_ids is None:
+        raise BookingError('seat_ids is required to select specific seats', 400)
+
+    if not isinstance(raw_seat_ids, list) or len(raw_seat_ids) == 0:
+        raise BookingError('seat_ids must be a non-empty list of seat IDs', 400)
+
+    normalized_ids = []
+    seen = set()
+    for sid in raw_seat_ids:
+        if isinstance(sid, bool) or not isinstance(sid, int) or sid <= 0:
+            raise BookingError('Each seat ID in seat_ids must be a positive integer', 400)
+        if sid in seen:
+            raise BookingError(f'Duplicate seat ID {sid} in selection', 400)
+        seen.add(sid)
+        normalized_ids.append(sid)
+
+    vehicle_id = _resolve_trip_vehicle_id(trip)
+    if vehicle_id is None:
+        raise BookingError('Trip does not have an assigned vehicle', 409)
+
+    seats = Seat.query.filter(Seat.id.in_(normalized_ids)).all()
+    seats_by_id = {seat.id: seat for seat in seats}
+
+    if len(seats_by_id) != len(normalized_ids):
+        missing = [sid for sid in normalized_ids if sid not in seats_by_id]
+        raise BookingError(f'Seat(s) not found: {missing}', 404)
+
+    ordered_seats = []
+    for sid in normalized_ids:
+        seat = seats_by_id[sid]
+        if seat.vehicle_id != vehicle_id:
+            raise BookingError(
+                f'Seat #{seat.seat_number} (id={seat.id}) does not belong to this trip\'s vehicle',
+                400,
+            )
+        if not seat.is_active:
+            raise BookingError(
+                f'Seat #{seat.seat_number} (id={seat.id}) is not available for selection',
+                409,
+            )
+        ordered_seats.append(seat)
+
+    taken_seat_ids = {
+        row[0]
+        for row in (
+            db.session.query(BookingSeat.seat_id)
+            .join(Booking, Booking.id == BookingSeat.booking_id)
+            .filter(
+                BookingSeat.trip_id == trip.id,
+                BookingSeat.seat_id.in_(normalized_ids),
+                Booking.status != BOOKING_STATUS_CANCELLED,
+            )
+            .all()
+        )
+    }
+
+    if taken_seat_ids:
+        taken_labels = [
+            f'#{seats_by_id[sid].seat_number}' for sid in normalized_ids if sid in taken_seat_ids
+        ]
+        raise BookingError(
+            f'Seat(s) already booked for this trip: {", ".join(taken_labels)}',
+            409,
+        )
+
+    return ordered_seats
+
+
 def create_new_booking(user_id, data):
     if not isinstance(data, dict):
         raise BookingError('A JSON object is required', 400)
 
     trip_id = data.get('trip_id')
-    seat_count = data.get('seat_count', 1)
-
     if isinstance(trip_id, bool) or not isinstance(trip_id, int):
         raise BookingError('trip_id must be an integer', 400)
-    if isinstance(seat_count, bool) or not isinstance(seat_count, int) or seat_count < 1:
-        raise BookingError('seat_count must be an integer greater than or equal to 1', 400)
 
     user = db.session.get(User, user_id)
     if user is None:
@@ -142,8 +254,29 @@ def create_new_booking(user_id, data):
     if existing_booking is not None:
         raise BookingError('You already have an active booking for this trip', 409)
 
+    selected_seats = _parse_and_validate_seats(trip, data)
+    seat_count = len(selected_seats)
+
+    # If client also sent seat_count, verify it matches the selected seats
+    if 'seat_count' in data and data.get('seat_count') is not None:
+        provided_count = data.get('seat_count')
+        if isinstance(provided_count, bool) or not isinstance(provided_count, int):
+            raise BookingError('seat_count must be an integer', 400)
+        if provided_count != seat_count:
+            raise BookingError('seat_count must match the number of selected seats', 400)
+
     capacity = trip.capacity
-    booked_count = trip.booked_count or 0
+    active_booked = (
+        db.session.query(func.count(BookingSeat.id))
+        .join(Booking, Booking.id == BookingSeat.booking_id)
+        .filter(
+            BookingSeat.trip_id == trip.id,
+            Booking.status != BOOKING_STATUS_CANCELLED,
+        )
+        .scalar()
+        or 0
+    )
+    booked_count = max(int(active_booked), int(trip.booked_count or 0))
     if capacity is None or capacity - booked_count < seat_count:
         raise BookingError('Not enough seats', 409)
 
@@ -188,7 +321,21 @@ def create_new_booking(user_id, data):
 
     try:
         db.session.add(booking)
+        db.session.flush()
+
+        for seat in selected_seats:
+            db.session.add(
+                BookingSeat(
+                    booking_id=booking.id,
+                    seat_id=seat.id,
+                    trip_id=trip.id,
+                )
+            )
+
         db.session.commit()
+    except IntegrityError as exc:
+        db.session.rollback()
+        raise BookingError('One or more selected seats were just taken', 409) from exc
     except SQLAlchemyError as exc:
         db.session.rollback()
         raise BookingError('Database error while creating booking', 500) from exc
@@ -247,6 +394,8 @@ def cancel_user_booking(booking_id, user_id, is_admin=False):
                 raise BookingError('Unable to release trip seats', 409)
 
             process_booking_refund(booking.id, trigger_paystack_refund=False)
+
+        BookingSeat.query.filter_by(booking_id=booking.id).delete(synchronize_session=False)
 
         booking.status = BOOKING_STATUS_CANCELLED
         db.session.commit()
