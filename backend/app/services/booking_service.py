@@ -19,6 +19,7 @@ from app.services.pricing_service import calculate_segment_fare
 
 
 DEFAULT_INSURANCE_FEE = Decimal('100.00')
+ADMIN_ROLES = {'admin'}
 
 
 class BookingError(Exception):
@@ -26,6 +27,15 @@ class BookingError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+def _is_admin_user(user=None, is_admin=False):
+    if bool(is_admin):
+        return True
+    if user is not None:
+        role = (getattr(user, 'role', None) or '').strip().lower()
+        return role in ADMIN_ROLES
+    return False
 
 
 def _resolve_trip_vehicle_id(trip):
@@ -343,20 +353,67 @@ def create_new_booking(user_id, data):
     return booking.to_dict()
 
 
-def list_user_bookings(user_id):
-    bookings = (
-        Booking.query.filter_by(user_id=user_id)
-        .order_by(Booking.created_at.desc())
-        .all()
-    )
+def list_bookings(user_id, role=None, is_admin=False, filters=None):
+    """
+    Lists bookings based on role:
+    - Admins see all bookings (with optional filters: status, trip_id, user_id).
+    - Non-admin users / passengers only ever see their own bookings (user_id).
+    """
+    filters = filters or {}
+    user = db.session.get(User, user_id) if user_id is not None else None
+    effective_role = (role if role is not None else getattr(user, 'role', None) or '').strip().lower()
+    has_admin_access = bool(is_admin) or (effective_role in ADMIN_ROLES)
+
+    query = Booking.query
+
+    if has_admin_access:
+        if filters.get('user_id') is not None and str(filters.get('user_id')).strip() != '':
+            try:
+                target_user_id = int(filters['user_id'])
+            except (TypeError, ValueError) as exc:
+                raise BookingError('user_id filter must be an integer', 400) from exc
+            query = query.filter(Booking.user_id == target_user_id)
+    else:
+        if user_id is None:
+            raise BookingError('User not found', 404)
+        query = query.filter(Booking.user_id == user_id)
+
+    if filters.get('status'):
+        query = query.filter(
+            func.lower(func.trim(Booking.status)) == str(filters['status']).strip().lower()
+        )
+
+    if filters.get('trip_id') is not None and str(filters.get('trip_id')).strip() != '':
+        try:
+            target_trip_id = int(filters['trip_id'])
+        except (TypeError, ValueError) as exc:
+            raise BookingError('trip_id filter must be an integer', 400) from exc
+        query = query.filter(Booking.trip_id == target_trip_id)
+
+    bookings = query.order_by(Booking.created_at.desc()).all()
     return [booking.to_dict() for booking in bookings]
+
+
+def list_user_bookings(user_id, role=None, is_admin=False, filters=None):
+    """
+    Backward-compatible wrapper around list_bookings.
+    Passengers / standard users only get their own bookings; admins can view all.
+    """
+    return list_bookings(
+        user_id=user_id,
+        role=role,
+        is_admin=is_admin,
+        filters=filters,
+    )
 
 
 def get_booking_for_user(booking_id, user_id, is_admin=False):
     booking = db.session.get(Booking, booking_id)
     if booking is None:
         raise BookingError('Booking not found', 404)
-    if booking.user_id != user_id and not is_admin:
+    user = db.session.get(User, user_id) if user_id is not None else None
+    has_admin_access = _is_admin_user(user=user, is_admin=is_admin)
+    if booking.user_id != user_id and not has_admin_access:
         raise BookingError('Forbidden', 403)
     return booking.to_dict()
 
@@ -365,7 +422,9 @@ def cancel_user_booking(booking_id, user_id, is_admin=False):
     booking = db.session.get(Booking, booking_id)
     if booking is None:
         raise BookingError('Booking not found', 404)
-    if booking.user_id != user_id and not is_admin:
+    user = db.session.get(User, user_id) if user_id is not None else None
+    has_admin_access = _is_admin_user(user=user, is_admin=is_admin)
+    if booking.user_id != user_id and not has_admin_access:
         raise BookingError('Forbidden', 403)
     if booking.status not in (BOOKING_STATUS_PENDING, BOOKING_STATUS_CONFIRMED):
         raise BookingError('Booking cannot be cancelled', 409)

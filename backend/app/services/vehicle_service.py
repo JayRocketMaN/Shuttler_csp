@@ -85,7 +85,12 @@ def _build_seats_for_vehicle(vehicle_id, capacity, rows, columns, custom_seats=N
             None,
             f"capacity ({capacity}) cannot exceed grid size ({rows} rows x {columns} columns = {total_cells} cells)",
         )
-
+    if capacity < total_cells:
+            return (
+                None,
+                f"capacity ({capacity}) must match stated grid size ({rows} rows x {columns} columns = {total_cells} cells)",
+            )
+    
     seat_index = 1
     for r in range(1, rows + 1):
         for c in range(1, columns + 1):

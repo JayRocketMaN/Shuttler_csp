@@ -14,6 +14,10 @@ class Config:
     JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", SECRET_KEY)
     SQLALCHEMY_DATABASE_URI = os.getenv("DATABASE_URL")
     PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY")
+    PAYSTACK_FALLBACK_EMAIL = os.getenv(
+        "PAYSTACK_FALLBACK_EMAIL",
+        os.getenv("PAYSTACK_TEST_EMAIL", "passenger@example.com"),
+    )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     # Distance-based shuttle pricing defaults (NGN)
     FARE_BASE_AMOUNT = Decimal(os.getenv("FARE_BASE_AMOUNT", "500.00"))
