@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -27,6 +28,8 @@ from app.models.trip import Trip
 from app.models.user import User
 
 PAYSTACK_BASE_URL = 'https://api.paystack.co'
+EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+ALLOWED_PAYMENT_ROLES = {'admin', 'passenger', 'user'}
 
 
 class PaymentError(Exception):
@@ -49,6 +52,70 @@ def _paystack_headers():
         'Authorization': f'Bearer {_get_paystack_secret_key()}',
         'Content-Type': 'application/json',
     }
+
+
+def _resolve_verified_user_email(user: User, requested_email=None) -> str:
+    role = (getattr(user, 'role', None) or '').strip().lower()
+    if role and role not in ALLOWED_PAYMENT_ROLES:
+        raise PaymentError(
+            'Only admin and passenger accounts can initialize trip payments',
+            403,
+        )
+
+    registered_email = (getattr(user, 'email', None) or '').strip()
+    if not registered_email or not EMAIL_RE.match(registered_email):
+        raise PaymentError('Registered user does not have a valid email address', 400)
+
+    # Cross-check that the email exists in the database and belongs to this exact user
+    db_user = User.query.filter(
+        and_(
+            User.id == user.id,
+            func.lower(func.trim(User.email)) == registered_email.lower(),
+        )
+    ).first()
+    if db_user is None:
+        raise PaymentError('Registered email could not be verified for this user', 400)
+
+    if requested_email is not None:
+        cleaned_requested = str(requested_email).strip()
+        if not cleaned_requested or not EMAIL_RE.match(cleaned_requested):
+            raise PaymentError('Provided email must be a valid standard email address', 400)
+
+        matching_owner = User.query.filter(
+            func.lower(func.trim(User.email)) == cleaned_requested.lower()
+        ).first()
+        if matching_owner is None:
+            raise PaymentError('Email does not match any registered user in the system', 400)
+        if matching_owner.id != user.id:
+            raise PaymentError('Email does not belong to the authenticated booking user', 403)
+
+        return cleaned_requested
+
+    return registered_email
+
+
+def _normalize_channels(channels):
+    if not isinstance(channels, list) or not channels:
+        return None
+    normalized = []
+    for ch in channels:
+        if isinstance(ch, str) and ch.strip():
+            cleaned = '_'.join(ch.strip().lower().replace('-', '_').split())
+            if cleaned not in normalized:
+                normalized.append(cleaned)
+    return normalized or None
+
+
+def _extract_paystack_error(resp, default_message):
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get('message'):
+            return data['message']
+    except ValueError:
+        text = (resp.text or '').strip()
+        if text:
+            return text[:300]
+    return default_message
 
 
 def verify_webhook_signature(raw_body: bytes, signature_header: str) -> bool:
@@ -78,7 +145,7 @@ def _reserve_seats_for_booking(trip_id: int, seat_count: int) -> bool:
     return updated_rows == 1
 
 
-def initialize_booking_payment(user_id: int, booking_id: int, channels=None):
+def initialize_booking_payment(user_id: int, booking_id: int, channels=None, email=None):
     booking = db.session.get(Booking, booking_id)
     if booking is None:
         raise PaymentError('Booking not found', 404)
@@ -100,15 +167,17 @@ def initialize_booking_payment(user_id: int, booking_id: int, channels=None):
         raise PaymentError('Not enough seats available on this trip', 409)
 
     user = db.session.get(User, user_id)
-    if user is None or not getattr(user, 'email', None):
-        raise PaymentError('User email is required to initialize payment', 400)
+    if user is None:
+        raise PaymentError('User not found', 404)
+
+    paystack_email = _resolve_verified_user_email(user, requested_email=email)
 
     amount_decimal = Decimal(str(booking.total_amount))
     amount_kobo = int(round(amount_decimal * Decimal('100')))
     reference = f'SHT-{uuid.uuid4().hex[:12].upper()}'
 
     payload = {
-        'email': user.email,
+        'email': paystack_email,
         'amount': amount_kobo,
         'reference': reference,
         'metadata': {
@@ -118,8 +187,9 @@ def initialize_booking_payment(user_id: int, booking_id: int, channels=None):
             'seat_count': booking.seat_count,
         },
     }
-    if isinstance(channels, list) and channels:
-        payload['channels'] = channels
+    normalized_channels = _normalize_channels(channels)
+    if normalized_channels:
+        payload['channels'] = normalized_channels
 
     try:
         resp = requests.post(
@@ -128,9 +198,12 @@ def initialize_booking_payment(user_id: int, booking_id: int, channels=None):
             headers=_paystack_headers(),
             timeout=15,
         )
-        resp.raise_for_status()
     except requests.RequestException as exc:
-        raise PaymentError(f'Failed to initialize payment with Paystack: {exc}', 502) from exc
+        raise PaymentError(f'Failed to reach Paystack: {exc}', 502) from exc
+
+    if not resp.ok:
+        detail = _extract_paystack_error(resp, f'HTTP {resp.status_code} from Paystack')
+        raise PaymentError(f'Paystack initialization rejected ({resp.status_code}): {detail}', 502)
 
     body = resp.json()
     if not body.get('status'):
@@ -180,9 +253,12 @@ def verify_booking_payment(reference: str):
             headers=_paystack_headers(),
             timeout=15,
         )
-        resp.raise_for_status()
     except requests.RequestException as exc:
-        raise PaymentError(f'Failed to verify payment with Paystack: {exc}', 502) from exc
+        raise PaymentError(f'Failed to reach Paystack: {exc}', 502) from exc
+
+    if not resp.ok:
+        detail = _extract_paystack_error(resp, f'HTTP {resp.status_code} from Paystack')
+        raise PaymentError(f'Paystack verification failed ({resp.status_code}): {detail}', 502)
 
     body = resp.json()
     if not body.get('status'):
