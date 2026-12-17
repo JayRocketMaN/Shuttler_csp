@@ -4,23 +4,21 @@ from flask import jsonify
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
 
 
-def role_required(required_role):
+def role_required(*allowed_roles):
     def wrapper(fn):
-
         @wraps(fn)
         def decorator(*args, **kwargs):
-
-            verify_jwt_in_request()  # checkx if the token send by the user is valid
+            verify_jwt_in_request()
 
             claims = get_jwt()
-            user_role = claims.get("role")  # extractx role from the token claims
+            user_role = claims.get("role")
 
-            if user_role != required_role:
+            if user_role not in allowed_roles:
                 return jsonify({
                     "error": "You don't have permission to access here"
-                })
+                }), 403
 
-            return fn(*args, **kwargs) # the route runs if the users role matches the required role
+            return fn(*args, **kwargs)
 
         return decorator
 
